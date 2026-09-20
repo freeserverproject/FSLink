@@ -1,5 +1,7 @@
 package jp.aoichaan0513.fslink.listener
 
+import io.supabase.postgrest.builder.Returning
+import io.supabase.postgrest.http.PostgrestHttpException
 import jp.aoichaan0513.fslink.api.MainAPI
 import jp.aoichaan0513.fslink.api.MainAPI.Companion.getPostgrestClient
 import jp.aoichaan0513.fslink.Main
@@ -50,6 +52,13 @@ class BotListener : ListenerAdapter() {
                 val userFuture = userManager.loadUser(uuid)
 
                 userFuture.thenAcceptAsync { lpUser ->
+                    // 解除だけ discord_id=null を送る。ここが落ちると後続の成功embedまで届かない。
+                    // 先にDBを更新し、失敗時は LP/config を触らずリトライ可能にする。
+                    if (!clearDiscordIdOnSupabase(uuid, user.id)) {
+                        sendUnexpectedError(channel)
+                        return@thenAcceptAsync
+                    }
+
                     // コンテキスト付きノードも含めて認証グループを外す。未所持(FAIL_LACKS相当)は解除済みとして続行する。
                     lpUser.getOwnNodes(NodeType.INHERITANCE)
                         .filter { it.groupName.equals(groupName, ignoreCase = true) }
@@ -70,11 +79,6 @@ class BotListener : ListenerAdapter() {
 
                     Main.pluginInstance.config.set("authedUsers.${user.id}", null)
                     Main.pluginInstance.saveConfig()
-
-                    getPostgrestClient()?.from<FreeserverUser>(MainAPI.TableName.FREESERVER_USER.table)
-                        ?.update(mapOf("discord_id" to null))
-                        ?.eq("mcuuid", uuid)
-                        ?.execute()
 
                     val embedBuilder = EmbedBuilder().setTimestamp(Instant.now()).setTitle("成功")
                         .setDescription("${user.asMention} とMinecraft アカウントとの連携を解除しました。\nMinecraft サーバーに再度参加して認証を行うことが出来ます。")
@@ -155,6 +159,37 @@ class BotListener : ListenerAdapter() {
                 channel.sendMessage(embedBuilder.build()).queue()
             }
             return
+        }
+    }
+
+    /**
+     * 連携解除時のみ discord_id を null にする。
+     * postgrest-kt は非2xxで PostgrestHttpException を投げる（メッセージは status のみで body は data 側）。
+     */
+    private fun clearDiscordIdOnSupabase(uuid: UUID, discordId: String): Boolean {
+        val client = getPostgrestClient()
+        if (client == null) {
+            Bukkit.getLogger().severe("連携解除: Postgrestクライアントを作成できません。config.ymlのsupabase設定を確認してください discord=$discordId")
+            return false
+        }
+
+        return try {
+            val response = client.from<FreeserverUser>(MainAPI.TableName.FREESERVER_USER.table)
+                .update(mapOf("discord_id" to null as String?), returning = Returning.MINIMAL)
+                .eq("mcuuid", uuid)
+                .execute()
+            Bukkit.getLogger().info("連携解除: supabase update discord=$discordId uuid=$uuid status=${response.status} body=${response.body}")
+            true
+        } catch (ex: PostgrestHttpException) {
+            Bukkit.getLogger().log(
+                Level.SEVERE,
+                "連携解除: Supabase更新に失敗 discord=$discordId uuid=$uuid status=${ex.status} body=${ex.data}",
+                ex
+            )
+            false
+        } catch (ex: Exception) {
+            Bukkit.getLogger().log(Level.SEVERE, "連携解除: Supabase通信に失敗 discord=$discordId uuid=$uuid", ex)
+            false
         }
     }
 
