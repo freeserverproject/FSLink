@@ -2,54 +2,48 @@ package jp.aoichaan0513.fslink.commands.main
 
 import jp.aoichaan0513.fslink.Main
 import jp.aoichaan0513.fslink.api.MainAPI
-import jp.aoichaan0513.fslink.api.MainAPI.Companion.getPostgrestClient
+import jp.aoichaan0513.fslink.api.VerifiedGroups
 import jp.aoichaan0513.fslink.commands.ICommand
 import jp.aoichaan0513.fslink.consts.FreeserverUser
-import net.dv8tion.jda.api.EmbedBuilder
-import net.luckperms.api.model.data.DataMutateResult
-import net.luckperms.api.node.Node
 import org.bukkit.Bukkit
 import org.bukkit.command.BlockCommandSender
 import org.bukkit.command.Command
 import org.bukkit.command.ConsoleCommandSender
 import org.bukkit.entity.Player
-import java.lang.Error
-import java.lang.NullPointerException
-import java.time.Instant
+import java.util.concurrent.CompletableFuture
 
-class CheckVerified(name: String) : ICommand(name){
+class CheckVerified(name: String, private val groups: VerifiedGroups) : ICommand(name) {
     override fun onPlayerCommand(sp: Player, cmd: Command, label: String, args: Array<String>) {
-        val playerList = getPostgrestClient()
-            ?.from<FreeserverUser>(MainAPI.TableName.FREESERVER_USER.table)
-            ?.select("discord_id")
-            ?.executeAndGetList<FreeserverUser>()
-        val userManager = Main.luckPerms.userManager
-        val groupName = Main.pluginInstance.config.getString("authedGroup", "sabamin")!!
-        val defaultGroupName = "default"
-
-        if (playerList != null) {
-            for (player in playerList) {
-                if (player.discord_id != null) {
-                    val userFuture = userManager.loadUser(player.mcuuid)
-                    userFuture.thenAcceptAsync { lpUser ->
-                        val result1 = lpUser.data().remove(Node.builder("group.${defaultGroupName}").build())
-                        val result2 = lpUser.data().add(Node.builder("group.${groupName}").build())
-                        if (result1 == DataMutateResult.SUCCESS && result2 == DataMutateResult.SUCCESS) {
-                            lpUser.primaryGroup = defaultGroupName
-                            Main.luckPerms.userManager.saveUser(lpUser)
-                            Bukkit.getLogger().info("The discordID of ${player.mcuuid} is ${player.discord_id}.")
-                        } else {
-                            Bukkit.getLogger().severe("予期しないエラーが発生しました")
-                            return@thenAcceptAsync
-                        }
-                    }
-                } else {
-                    Bukkit.getLogger().info("${player.mcuuid} is not verified.")
-                }
-            }
+        if (!groups.beginCheck()) {
+            sp.sendMessage("${MainAPI.getPrefix(MainAPI.PrefixType.WARNING)}連携状態を確認中です。")
             return
         }
-        throw NullPointerException("playerList is null")
+        val uuid = sp.uniqueId
+        MainAPI.runAsync { Main.playerAPI.getUsers() }
+            .thenCompose { checkVerified(it) }
+            .whenCompleteAsync({ _, error ->
+                groups.endCheck()
+                if (error != null) {
+                    MainAPI.logFailure("連携状態の確認に失敗しました。", error)
+                    Bukkit.getPlayer(uuid)?.sendMessage("${MainAPI.getPrefix(MainAPI.PrefixType.ERROR)}連携状態を確認できませんでした。")
+                }
+            }, MainAPI.mainExecutor)
+    }
+
+    private fun checkVerified(playerList: List<FreeserverUser>): CompletableFuture<Void> {
+        // 大人数でも LuckPerms への一斉読み込みを避け、保存失敗は当該 UUID に閉じ込める。
+        var previous = CompletableFuture.completedFuture<Void>(null)
+        for (player in playerList) {
+            if (player.discord_id == null) continue
+            val uuid = player.mcuuid
+            previous = previous.thenComposeAsync({
+                groups.verify(uuid).exceptionally { error ->
+                    MainAPI.logFailure("認証グループの更新に失敗しました。UUID=$uuid", error)
+                    null
+                }
+            }, MainAPI.mainExecutor)
+        }
+        return previous
     }
 
     override fun onBlockCommand(bs: BlockCommandSender, cmd: Command, label: String, args: Array<String>) {}

@@ -8,3 +8,8 @@ authors: [Aoichaan0513, FreeServer]
 commands:
   auth:
   checkverified:
+    permission: fslink.checkverified
+
+permissions:
+  fslink.checkverified:
+    default: op
