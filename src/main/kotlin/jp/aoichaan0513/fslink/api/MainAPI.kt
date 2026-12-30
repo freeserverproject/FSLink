@@ -35,7 +35,11 @@ class MainAPI {
         fun logFailure(operation: String, error: Throwable) {
             // 例外文やレスポンス本文には接続情報や IP アドレスが含まれることがある。
             val cause = if (error is CompletionException) error.cause ?: error else error
-            val reason = if (cause is PostgrestHttpException) "HTTP ${cause.status}" else cause.javaClass.simpleName
+            val reason = when (cause) {
+                is PostgrestHttpException -> "HTTP ${cause.status}"
+                is DuplicateUserException -> "データ不整合: freeserver_user の ${cause.column} が重複しています"
+                else -> cause.javaClass.simpleName
+            }
             Main.pluginInstance.logger.warning("$operation ($reason)")
         }
 

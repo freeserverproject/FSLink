@@ -3,7 +3,8 @@ package jp.aoichaan0513.fslink.api
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import io.supabase.postgrest.PostgrestClient
-import io.supabase.postgrest.builder.PostgrestFilterBuilder
+import io.supabase.postgrest.builder.Count
+import io.supabase.postgrest.builder.PostgrestTransformBuilder
 import io.supabase.postgrest.builder.Returning
 import io.supabase.postgrest.http.PostgrestHttpException
 import jp.aoichaan0513.fslink.consts.AccessLog
@@ -11,21 +12,55 @@ import jp.aoichaan0513.fslink.consts.FreeserverUser
 import jp.aoichaan0513.fslink.consts.JsonLocation
 import java.util.UUID
 
+class DuplicateUserException(val column: String) : IllegalStateException()
+
 class PlayerAPI(private val postgrestClient: PostgrestClient?) {
     private val gson = Gson()
     private val client get() = checkNotNull(postgrestClient) { "PostgREST が設定されていません。" }
+    private val userColumns = "mcuuid,discord_id"
 
     private fun users() = client.from<FreeserverUser>(MainAPI.TableName.FREESERVER_USER.table)
 
-    // postgrest-kt 0.2.0 はフィルター生成時に検索パラメータを引き継がないため、列指定は最後に行う。
-    private fun PostgrestFilterBuilder<FreeserverUser>.readUsers() =
-        select("mcuuid,discord_id").executeAndGetList<FreeserverUser>()
+    fun getUsers(): List<FreeserverUser> {
+        val result = mutableListOf<FreeserverUser>()
+        val discordIds = mutableSetOf<String>()
+        val pageSize = 1000L
+        while (true) {
+            // DB の取得上限が指定件数より小さくても途中で打ち切らないよう、実際に読めた件数で進める。
+            val offset = result.size.toLong()
+            val page = users().select()
+                .order("mcuuid")
+                .range(offset, offset + pageSize - 1)
+                .select(userColumns)
+                .executeAndGetList<FreeserverUser>()
+            if (page.isEmpty()) return result
 
-    fun getUsers() = users().select().readUsers()
+            // ページ境界の重複も権限変更を始める前に検出する。UUID は昇順なので直前の行と比較できる。
+            for (user in page) {
+                if (result.lastOrNull()?.mcuuid == user.mcuuid) throw DuplicateUserException("mcuuid")
+                if (user.discord_id != null && !discordIds.add(user.discord_id)) {
+                    throw DuplicateUserException("discord_id")
+                }
+                result.add(user)
+            }
+        }
+    }
 
-    fun findByUuid(uuid: UUID) = users().select().eq("mcuuid", uuid).readUsers().singleOrNull()
+    private fun PostgrestTransformBuilder<FreeserverUser>.readUser(column: String): FreeserverUser? {
+        // postgrest-kt 0.2.0 はフィルター生成時に検索パラメータを引き継がないため、列指定は最後に行う。
+        val response = select(userColumns).execute()
+        val rows = jsonConverter.deserializeList(checkNotNull(response.body), FreeserverUser::class.java)
+        if (rows.size > 1 || (response.count ?: 0L) > 1) throw DuplicateUserException(column)
+        return rows.firstOrNull()
+    }
 
-    fun findByDiscordId(discordId: String) = users().select().eq("discord_id", discordId).readUsers().singleOrNull()
+    // 取得上限が 1 件でも、絞り込み後の総件数から重複を検出できるようにする。
+    private fun findUser(column: String, value: Any) =
+        users().select(count = Count.EXACT).eq(column, value).limit(2).readUser(column)
+
+    fun findByUuid(uuid: UUID) = findUser("mcuuid", uuid)
+
+    fun findByDiscordId(discordId: String) = findUser("discord_id", discordId)
 
     fun ensureUser(uuid: UUID) {
         try {
@@ -61,7 +96,7 @@ class PlayerAPI(private val postgrestClient: PostgrestClient?) {
         val updated = users().update(mapOf("discord_id" to discordId))
             .eq("mcuuid", uuid)
             .`is`("discord_id", null)
-            .readUsers().single()
+            .readUser("mcuuid")
         check(updated == FreeserverUser(uuid, discordId))
     }
 
@@ -70,7 +105,7 @@ class PlayerAPI(private val postgrestClient: PostgrestClient?) {
         val updated = users().update(mapOf("discord_id" to null))
             .eq("mcuuid", uuid)
             .eq("discord_id", discordId)
-            .readUsers().single()
+            .readUser("mcuuid")
         check(updated == FreeserverUser(uuid, null))
     }
 }

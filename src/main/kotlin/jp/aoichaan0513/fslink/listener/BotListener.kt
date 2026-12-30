@@ -2,24 +2,21 @@ package jp.aoichaan0513.fslink.listener
 
 import jp.aoichaan0513.fslink.Main
 import jp.aoichaan0513.fslink.api.MainAPI
+import jp.aoichaan0513.fslink.api.VerifiedGroups
+import jp.aoichaan0513.fslink.commands.main.Auth
 import net.dv8tion.jda.api.EmbedBuilder
 import net.dv8tion.jda.api.events.message.guild.GuildMessageReceivedEvent
 import net.dv8tion.jda.api.hooks.ListenerAdapter
 import net.dv8tion.jda.api.utils.MarkdownUtil
-import net.luckperms.api.model.data.DataMutateResult
-import net.luckperms.api.node.Node
-import org.apache.commons.lang3.RandomStringUtils
 import org.bukkit.Bukkit
 import org.bukkit.ChatColor
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 
-class BotListener : ListenerAdapter() {
+class BotListener(private val groups: VerifiedGroups) : ListenerAdapter() {
     private val plugin = Main.pluginInstance
     private val channelId = plugin.config.getLong("channelId")
-    private val groupName = plugin.config.getString("authedGroup", "sabamin")!!
-    private val defaultGroupName = "default"
     private val pendingDiscordIds = mutableSetOf<String>()
 
     override fun onGuildMessageReceived(e: GuildMessageReceivedEvent) {
@@ -44,7 +41,7 @@ class BotListener : ListenerAdapter() {
         val result = if (isUnlink) {
             unlink(e)
         } else {
-            val uuid = authCodes.remove(message)
+            val uuid = Auth.consumeCode(message)
             if (uuid == null) {
                 sendError(e, "そのコードは見つかりませんでした。")
                 return
@@ -71,7 +68,11 @@ class BotListener : ListenerAdapter() {
     private fun link(e: GuildMessageReceivedEvent, uuid: UUID): CompletableFuture<Void> {
         val discordId = e.author.id
         return MainAPI.runAsync { Main.playerAPI.link(uuid, discordId) }
-            .thenCompose { changeGroup(uuid, defaultGroupName, groupName) }
+            .thenComposeAsync({
+                // 権限保存が失敗しても DB の連携は成立しているため、保存完了を待たずに無効化する。
+                Auth.cancelAuth(uuid)
+                groups.grant(uuid)
+            }, MainAPI.mainExecutor)
             .thenRunAsync({
                 saveAuth(discordId, uuid)
                 completeLink(e, uuid)
@@ -81,34 +82,24 @@ class BotListener : ListenerAdapter() {
     private fun unlink(e: GuildMessageReceivedEvent): CompletableFuture<Void> {
         val discordId = e.author.id
         // 前回の解除で設定を削除した後に DB 更新が失敗しても、DB の連携先を使って再試行できる。
-        return MainAPI.runAsync { Main.playerAPI.findByDiscordId(discordId) }.thenCompose { user ->
+        return MainAPI.runAsync { Main.playerAPI.findByDiscordId(discordId) }.thenComposeAsync({ user ->
             if (user == null) {
                 sendError(e, "連携されていないため連携の解除ができませんでした。\nMinecraft サーバーに参加して連携を開始してください。")
-                return@thenCompose CompletableFuture.completedFuture<Void>(null)
+                return@thenComposeAsync CompletableFuture.completedFuture<Void>(null)
             }
 
             val uuid = user.mcuuid
             // 解除失敗時にも権限は戻さず、DB 更新まで完了した場合に限り成功を通知する。
-            changeGroup(uuid, groupName, defaultGroupName)
+            groups.revoke(uuid)
                 .thenRunAsync({ saveAuth(discordId, null) }, MainAPI.mainExecutor)
                 .thenRunAsync({ Main.playerAPI.unlink(uuid, discordId) }, MainAPI.asyncExecutor)
-                .thenRun {
+                .thenRunAsync({
+                    groups.clearPendingUnlink(uuid)
                     val embed = EmbedBuilder().setTimestamp(Instant.now()).setTitle("成功")
                         .setDescription("${e.author.asMention} とMinecraft アカウントとの連携を解除しました。\nMinecraft サーバーに再度参加して認証を行うことが出来ます。")
                     e.channel.sendMessage(embed.build()).queue()
-                }
-        }
-    }
-
-    private fun changeGroup(uuid: UUID, from: String, to: String): CompletableFuture<Void> {
-        // modifyUser の完了には保存も含まれる。再試行時はすでに目的の状態にあるノードも許容する。
-        return Main.luckPerms.userManager.modifyUser(uuid) { user ->
-            val removed = user.data().remove(Node.builder("group.$from").build())
-            check(removed == DataMutateResult.SUCCESS || removed == DataMutateResult.FAIL_LACKS)
-            val added = user.data().add(Node.builder("group.$to").build())
-            check(added == DataMutateResult.SUCCESS || added == DataMutateResult.FAIL_ALREADY_HAS)
-            user.primaryGroup = to
-        }
+                }, MainAPI.mainExecutor)
+        }, MainAPI.mainExecutor)
     }
 
     private fun saveAuth(discordId: String, uuid: UUID?) {
@@ -119,12 +110,19 @@ class BotListener : ListenerAdapter() {
     private fun completeLink(e: GuildMessageReceivedEvent, uuid: UUID) {
         val player = Bukkit.getOfflinePlayer(uuid)
         val name = checkNotNull(player.name)
-        for (map in plugin.config.getMapList("runCommands")) {
+        for ((index, map) in plugin.config.getMapList("runCommands").withIndex()) {
+            val type = map["type"] as? String
+            val sender = when {
+                type.equals("player", true) -> Bukkit.getPlayer(uuid)?.takeIf { it.isOnline } ?: continue
+                type.equals("console", true) -> Bukkit.getConsoleSender()
+                else -> {
+                    plugin.logger.warning("runCommands の ${index + 1} 件目は type が不正なためスキップしました。")
+                    continue
+                }
+            }
             val cmd = (map["command"] as String).replace("{replace:player_name}", name)
                 .replace("{replace:player_uuid}", uuid.toString())
-            val type = map["type"] as? String ?: "console"
-            val sender = if (type.equals("player", true)) player.player else null
-            Bukkit.dispatchCommand(sender ?: Bukkit.getConsoleSender(), cmd)
+            Bukkit.dispatchCommand(sender, cmd)
         }
 
         val embed = EmbedBuilder().setTimestamp(Instant.now())
@@ -139,20 +137,5 @@ class BotListener : ListenerAdapter() {
     private fun sendError(e: GuildMessageReceivedEvent, message: String) {
         val embed = EmbedBuilder().setTimestamp(Instant.now()).setTitle("エラー").setDescription(message)
         e.channel.sendMessage(embed.build()).queue()
-    }
-
-    companion object {
-        private val authCodes = mutableMapOf<String, UUID>()
-
-        fun issueCode(uuid: UUID): String {
-            cancelAuth(uuid)
-            val code = RandomStringUtils.randomAlphanumeric(6)
-            authCodes[code] = uuid
-            return code
-        }
-
-        fun cancelAuth(uuid: UUID) {
-            authCodes.values.remove(uuid)
-        }
     }
 }

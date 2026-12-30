@@ -2,6 +2,8 @@ package jp.aoichaan0513.fslink.listener
 
 import jp.aoichaan0513.fslink.Main
 import jp.aoichaan0513.fslink.api.MainAPI
+import jp.aoichaan0513.fslink.api.PlayerTaskQueue
+import jp.aoichaan0513.fslink.commands.main.Auth
 import jp.aoichaan0513.fslink.consts.AccessLog
 import jp.aoichaan0513.fslink.consts.JsonLocation
 import net.md_5.bungee.api.ChatMessageType
@@ -16,8 +18,10 @@ import org.bukkit.event.player.AsyncPlayerPreLoginEvent
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerQuitEvent
 import java.time.LocalDateTime
+import java.util.concurrent.CompletableFuture
 
 class PlayerListener : Listener {
+    private val logoutSaves = PlayerTaskQueue()
 
     @EventHandler
     fun onPreLogin(e: AsyncPlayerPreLoginEvent) {
@@ -58,19 +62,17 @@ class PlayerListener : Listener {
     @EventHandler
     fun onQuit(e: PlayerQuitEvent) {
         val uuid = e.player.uniqueId
-        BotListener.cancelAuth(uuid)
+        Auth.cancelAuth(uuid)
 
         // 退出後の非同期タスクでは Player や Location にアクセスできないため、ここで値を確定する。
         val location = e.player.location
         val snapshot = JsonLocation(
             location.x, location.y, location.z, location.yaw, location.pitch, location.world?.uid.toString()
         )
-        MainAPI.asyncExecutor.execute {
-            try {
-                Main.playerAPI.saveLogoutLocation(uuid, snapshot)
-            } catch (error: Exception) {
-                MainAPI.logFailure("last_logout_location の更新に失敗しました。UUID=$uuid", error)
-            }
+        logoutSaves.enqueue(uuid) {
+            CompletableFuture.runAsync({ Main.playerAPI.saveLogoutLocation(uuid, snapshot) }, MainAPI.asyncExecutor)
+        }.whenComplete { _, error ->
+            if (error != null) MainAPI.logFailure("last_logout_location の更新に失敗しました。UUID=$uuid", error)
         }
     }
 }

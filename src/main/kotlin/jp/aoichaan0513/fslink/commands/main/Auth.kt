@@ -3,24 +3,31 @@ package jp.aoichaan0513.fslink.commands.main
 import jp.aoichaan0513.fslink.Main
 import jp.aoichaan0513.fslink.api.MainAPI
 import jp.aoichaan0513.fslink.commands.ICommand
-import jp.aoichaan0513.fslink.listener.BotListener
+import jp.aoichaan0513.fslink.consts.FreeserverUser
 import net.md_5.bungee.api.ChatMessageType
 import net.md_5.bungee.api.chat.ClickEvent
 import net.md_5.bungee.api.chat.ComponentBuilder
 import net.md_5.bungee.api.chat.HoverEvent
 import net.md_5.bungee.api.chat.TextComponent
+import org.apache.commons.lang3.RandomStringUtils
 import org.bukkit.Bukkit
 import org.bukkit.ChatColor
 import org.bukkit.command.BlockCommandSender
 import org.bukkit.command.Command
 import org.bukkit.command.ConsoleCommandSender
 import org.bukkit.entity.Player
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
 
 class Auth(name: String) : ICommand(name) {
 
     override fun onPlayerCommand(sp: Player, cmd: Command, label: String, args: Array<String>) {
         val uuid = sp.uniqueId
-        MainAPI.runAsync { Main.playerAPI.findByUuid(uuid) }.whenCompleteAsync({ user, error ->
+        val lookup = MainAPI.runAsync { Main.playerAPI.findByUuid(uuid) }
+        lookups[uuid] = lookup
+        lookup.whenCompleteAsync({ user, error ->
+            // 同じ UUID で再接続・再照会されても、古い応答で新しいセッションにコードを発行しない。
+            if (!lookups.remove(uuid, lookup)) return@whenCompleteAsync
             val player = Bukkit.getPlayer(uuid) ?: return@whenCompleteAsync
             if (error != null) {
                 MainAPI.logFailure("連携状態の取得に失敗しました。UUID=$uuid", error)
@@ -34,7 +41,7 @@ class Auth(name: String) : ICommand(name) {
 
     private fun showAuth(sp: Player, discordId: String?) {
         if (discordId == null) {
-            val code = BotListener.issueCode(sp.uniqueId)
+            val code = issueCode(sp.uniqueId)
 
             val inviteLink = Main.pluginInstance.config.getString("inviteLink", "https://discord.gg/WudKwEj")
 
@@ -68,6 +75,7 @@ class Auth(name: String) : ICommand(name) {
             sp.spigot().sendMessage(ChatMessageType.CHAT, textComponent1)
             return
         }
+        cancelAuth(sp.uniqueId)
         sp.sendMessage("${MainAPI.getPrefix(MainAPI.PrefixType.ERROR)}すでに連携しています。")
         return
     }
@@ -95,5 +103,28 @@ class Auth(name: String) : ICommand(name) {
         args: Array<String>
     ): List<String> {
         return emptyList()
+    }
+
+    companion object {
+        // コードの発行・消費と照会の無効化を Bukkit のメインスレッドに揃え、二重使用を防ぐ。
+        private val lookups = mutableMapOf<UUID, CompletableFuture<FreeserverUser?>>()
+        private val authCodes = mutableMapOf<String, UUID>()
+
+        private fun issueCode(uuid: UUID): String {
+            cancelAuth(uuid)
+            var code: String
+            do {
+                code = RandomStringUtils.randomAlphanumeric(6)
+            } while (code in authCodes)
+            authCodes[code] = uuid
+            return code
+        }
+
+        fun consumeCode(code: String): UUID? = authCodes.remove(code)
+
+        fun cancelAuth(uuid: UUID) {
+            lookups.remove(uuid)
+            authCodes.values.remove(uuid)
+        }
     }
 }
