@@ -1,17 +1,15 @@
 package jp.aoichaan0513.fslink.commands.main
 
+import jp.aoichaan0513.fslink.Main
 import jp.aoichaan0513.fslink.api.MainAPI
-import jp.aoichaan0513.fslink.api.MainAPI.Companion.getPostgrestClient
 import jp.aoichaan0513.fslink.commands.ICommand
 import jp.aoichaan0513.fslink.listener.BotListener
-import jp.aoichaan0513.fslink.Main
-import jp.aoichaan0513.fslink.consts.FreeserverUser
 import net.md_5.bungee.api.ChatMessageType
 import net.md_5.bungee.api.chat.ClickEvent
 import net.md_5.bungee.api.chat.ComponentBuilder
 import net.md_5.bungee.api.chat.HoverEvent
 import net.md_5.bungee.api.chat.TextComponent
-import org.apache.commons.lang3.RandomStringUtils
+import org.bukkit.Bukkit
 import org.bukkit.ChatColor
 import org.bukkit.command.BlockCommandSender
 import org.bukkit.command.Command
@@ -21,17 +19,22 @@ import org.bukkit.entity.Player
 class Auth(name: String) : ICommand(name) {
 
     override fun onPlayerCommand(sp: Player, cmd: Command, label: String, args: Array<String>) {
-        val discord_id = getPostgrestClient()
-            ?.from<FreeserverUser>(MainAPI.TableName.FREESERVER_USER.table)
-            ?.select("discord_id")
-            ?.eq("mcuuid", sp.uniqueId)
-            ?.single()
-            ?.executeAndGetSingle<FreeserverUser>()
-            ?.discord_id
+        val uuid = sp.uniqueId
+        MainAPI.runAsync { Main.playerAPI.findByUuid(uuid) }.whenCompleteAsync({ user, error ->
+            val player = Bukkit.getPlayer(uuid) ?: return@whenCompleteAsync
+            if (error != null) {
+                MainAPI.logFailure("連携状態の取得に失敗しました。UUID=$uuid", error)
+                player.sendMessage("${MainAPI.getPrefix(MainAPI.PrefixType.ERROR)}連携状態を確認できませんでした。")
+                return@whenCompleteAsync
+            }
+            // 接続時の登録に失敗していても、連携時に行を作れるためコードを発行できる。
+            showAuth(player, user?.discord_id)
+        }, MainAPI.mainExecutor)
+    }
 
-        if (discord_id == null) {
-            val code = RandomStringUtils.randomAlphanumeric(6)
-            BotListener.hashMap[code] = sp.uniqueId
+    private fun showAuth(sp: Player, discordId: String?) {
+        if (discordId == null) {
+            val code = BotListener.issueCode(sp.uniqueId)
 
             val inviteLink = Main.pluginInstance.config.getString("inviteLink", "https://discord.gg/WudKwEj")
 

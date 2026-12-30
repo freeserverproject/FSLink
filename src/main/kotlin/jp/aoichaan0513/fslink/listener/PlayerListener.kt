@@ -1,7 +1,9 @@
 package jp.aoichaan0513.fslink.listener
 
-import jp.aoichaan0513.fslink.api.MainAPI
 import jp.aoichaan0513.fslink.Main
+import jp.aoichaan0513.fslink.api.MainAPI
+import jp.aoichaan0513.fslink.consts.AccessLog
+import jp.aoichaan0513.fslink.consts.JsonLocation
 import net.md_5.bungee.api.ChatMessageType
 import net.md_5.bungee.api.chat.ClickEvent
 import net.md_5.bungee.api.chat.ComponentBuilder
@@ -10,10 +12,29 @@ import net.md_5.bungee.api.chat.TextComponent
 import org.bukkit.ChatColor
 import org.bukkit.event.EventHandler
 import org.bukkit.event.Listener
+import org.bukkit.event.player.AsyncPlayerPreLoginEvent
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerQuitEvent
+import java.time.LocalDateTime
 
 class PlayerListener : Listener {
+
+    @EventHandler
+    fun onPreLogin(e: AsyncPlayerPreLoginEvent) {
+        // 参加に至らなかった接続試行も対象なので、登録の成否にかかわらず試行時刻で記録する。
+        val uuid = e.uniqueId
+        val log = AccessLog(uuid, LocalDateTime.now().toString(), e.address.hostAddress)
+        try {
+            Main.playerAPI.ensureUser(uuid)
+        } catch (error: Exception) {
+            MainAPI.logFailure("freeserver_user の登録に失敗しました。UUID=$uuid", error)
+        }
+        try {
+            Main.playerAPI.recordAccess(log)
+        } catch (error: Exception) {
+            MainAPI.logFailure("access_log の記録に失敗しました。UUID=$uuid", error)
+        }
+    }
 
     @EventHandler
     fun onJoin(e: PlayerJoinEvent) {
@@ -36,15 +57,19 @@ class PlayerListener : Listener {
 
     @EventHandler
     fun onQuit(e: PlayerQuitEvent) {
-        val p = e.player
+        val uuid = e.player.uniqueId
+        BotListener.cancelAuth(uuid)
 
-        // 退出時に認証をキャンセル
-        if (BotListener.hashMap.containsValue(p.uniqueId)) {
-            for ((key, value) in BotListener.hashMap) {
-                if (value == p.uniqueId) {
-                    BotListener.hashMap.remove(key)
-                    break
-                }
+        // 退出後の非同期タスクでは Player や Location にアクセスできないため、ここで値を確定する。
+        val location = e.player.location
+        val snapshot = JsonLocation(
+            location.x, location.y, location.z, location.yaw, location.pitch, location.world?.uid.toString()
+        )
+        MainAPI.asyncExecutor.execute {
+            try {
+                Main.playerAPI.saveLogoutLocation(uuid, snapshot)
+            } catch (error: Exception) {
+                MainAPI.logFailure("last_logout_location の更新に失敗しました。UUID=$uuid", error)
             }
         }
     }

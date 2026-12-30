@@ -1,11 +1,9 @@
 package jp.aoichaan0513.fslink.consts
 
-import java.util.*
+import java.util.UUID
 
-data class FreeserverUser constructor(
+// permissions は用途と型が未確認のため、連携で取得する列に含めず DB の値も変更しない。
+data class FreeserverUser(
     val mcuuid: UUID,
-    val discord_id: String?,
-    val permissions: String,
-    val bank_id: UUID?,
-    val wallet_id: UUID?
+    val discord_id: String?
 )

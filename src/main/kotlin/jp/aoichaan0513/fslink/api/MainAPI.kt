@@ -1,19 +1,43 @@
 package jp.aoichaan0513.fslink.api
 
-import io.supabase.postgrest.PostgrestDefaultClient
+import io.supabase.postgrest.PostgrestClient
+import io.supabase.postgrest.http.PostgrestHttpClientApache
+import io.supabase.postgrest.http.PostgrestHttpException
+import io.supabase.postgrest.jsonConverter
 import jp.aoichaan0513.fslink.Main
+import org.apache.hc.client5.http.config.RequestConfig
+import org.apache.hc.client5.http.impl.classic.HttpClients
 import org.bukkit.Bukkit
 import org.bukkit.ChatColor
 import org.bukkit.GameMode
 import org.bukkit.OfflinePlayer
 import org.bukkit.entity.Player
 import java.net.URI
+import java.net.URISyntaxException
 import java.util.*
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import java.util.function.Supplier
 
 class MainAPI {
     companion object {
 
         private val hidePlayers = mutableSetOf<UUID>()
+
+        val mainExecutor = Executor { Bukkit.getScheduler().runTask(Main.pluginInstance, it) }
+        val asyncExecutor = Executor { Bukkit.getScheduler().runTaskAsynchronously(Main.pluginInstance, it) }
+
+        fun <T> runAsync(task: () -> T): CompletableFuture<T> =
+            CompletableFuture.supplyAsync(Supplier { task() }, asyncExecutor)
+
+        fun logFailure(operation: String, error: Throwable) {
+            // 例外文やレスポンス本文には接続情報や IP アドレスが含まれることがある。
+            val cause = if (error is CompletionException) error.cause ?: error else error
+            val reason = if (cause is PostgrestHttpException) "HTTP ${cause.status}" else cause.javaClass.simpleName
+            Main.pluginInstance.logger.warning("$operation ($reason)")
+        }
 
         fun addHidePlayer(p: Player, force: Boolean = true) {
             hidePlayers.add(p.uniqueId)
@@ -70,16 +94,38 @@ class MainAPI {
             return "$backColor> $forwardColor"
         }
 
-        fun getPostgrestClient(): PostgrestDefaultClient? {
+        fun getPostgrestClient(): PostgrestClient? {
             val serviceKey = Main.pluginInstance.config.getString("supabase.serviceKey")
             val uri = Main.pluginInstance.config.getString("supabase.requestURI")
-            if (serviceKey == null || uri == null) {
-                println("§cserviceKey又はrequestURIが設定されていません,config.ymlを確認してください")
+            if (serviceKey.isNullOrBlank() || uri.isNullOrBlank()) {
+                Main.pluginInstance.logger.warning("config.yml の supabase.serviceKey と supabase.requestURI を確認してください。")
                 return null
             }
-            return PostgrestDefaultClient(
-                uri = URI(uri),
-                headers = mapOf("Authorization" to "Bearer $serviceKey", "apikey" to serviceKey)
+            val endpoint = try {
+                URI(uri)
+            } catch (e: URISyntaxException) {
+                logFailure("supabase.requestURI が不正です。", e)
+                return null
+            }
+
+            // ログイン処理の待ち時間を抑え、応答喪失時に接続試行を二重記録しないようにする。
+            val requestConfig = RequestConfig.custom()
+                .setConnectTimeout(2, TimeUnit.SECONDS)
+                .setResponseTimeout(3, TimeUnit.SECONDS)
+                .build()
+            return PostgrestClient(
+                uri = endpoint,
+                headers = mapOf("Authorization" to "Bearer $serviceKey", "apikey" to serviceKey),
+                httpClient = PostgrestHttpClientApache(
+                    httpClient = {
+                        HttpClients.custom()
+                            .setDefaultRequestConfig(requestConfig)
+                            .disableAutomaticRetries()
+                            .build()
+                    },
+                    jsonConverter = jsonConverter
+                ),
+                jsonConverter = jsonConverter
             )
         }
     }
@@ -133,7 +179,6 @@ class MainAPI {
 
     enum class TableName(val table: String) {
         FREESERVER_USER("freeserver_user"),
-        BANK_BALANCES("bank_balances"),
-        WALLET_BALANCES("wallet_balances")
+        ACCESS_LOG("access_log")
     }
 }

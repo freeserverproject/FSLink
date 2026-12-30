@@ -1,6 +1,7 @@
 package jp.aoichaan0513.fslink
 
 import jp.aoichaan0513.fslink.api.MainAPI
+import jp.aoichaan0513.fslink.api.PlayerAPI
 import jp.aoichaan0513.fslink.commands.ICommand
 import jp.aoichaan0513.fslink.commands.main.Auth
 import jp.aoichaan0513.fslink.commands.main.CheckVerified
@@ -24,12 +25,15 @@ class Main : JavaPlugin() {
         lateinit var botInstance: JDA
 
         lateinit var luckPerms: LuckPerms
+        lateinit var playerAPI: PlayerAPI
     }
 
     override fun onEnable() {
         pluginInstance = this
 
         saveDefaultConfig()
+        // 非同期の記録処理から Bukkit の設定を読み出さずに済むよう、起動時に接続先を確定する。
+        playerAPI = PlayerAPI(MainAPI.getPostgrestClient())
 
         val provider = Bukkit.getServicesManager().getRegistration(LuckPerms::class.java)
         if (provider != null) {
